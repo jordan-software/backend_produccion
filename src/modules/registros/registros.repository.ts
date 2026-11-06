@@ -1,0 +1,156 @@
+import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { DataSource, In, IsNull, QueryFailedError, Repository } from 'typeorm';
+import { EstadoRegistro, Registro } from './entities/registro.entity';
+import { TipoTareaCampo } from './entities/tipo-tarea-campo.entity';
+import { ValoresRegistro } from './campos/validar-campos';
+
+export interface DatosRegistro {
+  tareaId: number;
+  plantaId: number | null; // null = todo el lote
+  usuarioId: number;
+  uuid: string;
+  valores: ValoresRegistro;
+}
+
+/** Capa de acceso a datos: tabla registros (de Producción) y etiquetas (solo lectura). */
+@Injectable()
+export class RegistrosRepository {
+  constructor(
+    @InjectRepository(Registro)
+    private readonly repo: Repository<Registro>,
+    @InjectRepository(TipoTareaCampo)
+    private readonly campos: Repository<TipoTareaCampo>,
+    private readonly dataSource: DataSource,
+  ) {}
+
+  buscarPorUuid(uuid: string): Promise<Registro | null> {
+    return this.repo.findOne({ where: { uuid } });
+  }
+
+  /** Estado del ÚLTIMO registro (mayor id) de esa tarea y planta; null si no hay ninguno. */
+  async ultimoEstado(tareaId: number, plantaId: number | null): Promise<EstadoRegistro | null> {
+    const fila = await this.repo.findOne({
+      select: { id: true, estado: true },
+      where: { tareaId, plantaId: plantaId ?? IsNull() },
+      order: { id: 'DESC' },
+    });
+    return fila?.estado ?? null;
+  }
+
+  /**
+   * Guarda el resultado de una planta (o de todo el lote):
+   *  - si hay uno REGISTRADO → UPDATE (corrección antes de que el docente lo revise)
+   *  - si no (no hay, o el último está ANULADO) → INSERT de una fila nueva
+   *  - si el uuid ya existe (reenvío sin conexión) → no duplica
+   */
+  async guardar(d: DatosRegistro): Promise<number> {
+    const columnas = aColumnas(d.valores);
+    try {
+      return await this.dataSource.transaction(async (m) => {
+        const actualizar = m
+          .createQueryBuilder()
+          .update(Registro)
+          .set(columnas)
+          .where('tarea_id = :tareaId', { tareaId: d.tareaId })
+          .andWhere("estado = 'REGISTRADO'");
+        if (d.plantaId === null) actualizar.andWhere('planta_id IS NULL');
+        else actualizar.andWhere('planta_id = :plantaId', { plantaId: d.plantaId });
+
+        const actualizados = (await actualizar.returning(['id']).execute()).raw as { id: number }[];
+        if (actualizados.length > 0) return actualizados[0].id;
+
+        const insertados = (
+          await m
+            .createQueryBuilder()
+            .insert()
+            .into(Registro)
+            .values({
+              tareaId: d.tareaId,
+              plantaId: d.plantaId,
+              usuarioId: d.usuarioId,
+              uuid: d.uuid,
+              estado: 'REGISTRADO',
+              ...columnas,
+            })
+            .orIgnore() // ON CONFLICT DO NOTHING (mismo uuid = ya estaba guardado)
+            .returning(['id'])
+            .execute()
+        ).raw as { id: number }[];
+        if (insertados.length > 0) return insertados[0].id;
+
+        const existente = await m.findOne(Registro, { where: { uuid: d.uuid } });
+        if (existente) return existente.id;
+        throw new ConflictException('Ya hay un registro por revisar de esta planta en esta tarea');
+      });
+    } catch (e) {
+      throw traducirError(e);
+    }
+  }
+
+  /** Plantas cuyo ÚLTIMO registro no está anulado (por revisar o validado). */
+  async plantasRegistradas(tareaId: number): Promise<Set<number>> {
+    const filas: { planta_id: number }[] = await this.dataSource.query(
+      `SELECT planta_id
+         FROM (SELECT DISTINCT ON (planta_id) planta_id, estado
+                 FROM registros
+                WHERE tarea_id = $1 AND planta_id IS NOT NULL
+                ORDER BY planta_id, id DESC) ultimos
+        WHERE estado <> 'ANULADO'`,
+      [tareaId],
+    );
+    return new Set(filas.map((f) => Number(f.planta_id)));
+  }
+
+  /** Etiquetas de varios tipos de tarea, en su orden. */
+  camposDeTipos(tipoIds: number[]): Promise<TipoTareaCampo[]> {
+    if (!tipoIds.length) return Promise.resolve([]);
+    return this.campos.find({ where: { tipoTareaId: In(tipoIds) }, order: { orden: 'ASC' } });
+  }
+
+  /** HU03 – Historial del estudiante entre dos fechas (incluye los anulados, con su motivo). */
+  historialDeUsuario(usuarioId: number, desde: string, hasta: string, limite = 500): Promise<Registro[]> {
+    return this.repo
+      .createQueryBuilder('registro')
+      .innerJoinAndSelect('registro.tarea', 'tarea')
+      .innerJoinAndSelect('tarea.tipoTarea', 'tipoTarea')
+      .innerJoinAndSelect('tarea.lote', 'lote')
+      .leftJoinAndSelect('registro.planta', 'planta')
+      .where('registro.usuarioId = :usuarioId', { usuarioId })
+      .andWhere('registro.fecha1 BETWEEN :desde AND :hasta', { desde, hasta })
+      .orderBy('registro.fecha1', 'DESC')
+      .addOrderBy('registro.fechaRegistro', 'DESC')
+      .limit(limite)
+      .getMany();
+  }
+}
+
+/** Todas las columnas de datos: las que no vienen quedan en NULL. */
+function aColumnas(v: ValoresRegistro) {
+  return {
+    entero1: v.entero_1 ?? null,
+    entero2: v.entero_2 ?? null,
+    entero3: v.entero_3 ?? null,
+    decimal1: v.decimal_1 ?? null,
+    decimal2: v.decimal_2 ?? null,
+    texto1: v.texto_1 ?? null,
+    texto2: v.texto_2 ?? null,
+    descripcion: v.descripcion ?? null,
+    fecha1: v.fecha_1 ?? null,
+    fecha2: v.fecha_2 ?? null,
+  };
+}
+
+/** Errores de las reglas de la base → mensajes para la app. */
+function traducirError(e: unknown): unknown {
+  if (e instanceof QueryFailedError) {
+    const err = e.driverError as { code?: string; message?: string };
+    if (err.code === '23505') {
+      return new ConflictException('Ya hay un registro por revisar de esta planta en esta tarea');
+    }
+    if (err.code === '23514') {
+      return new BadRequestException(err.message ?? 'El registro no cumple las reglas de la base de datos');
+    }
+  }
+  return e;
+}
