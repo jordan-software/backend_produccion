@@ -5,7 +5,7 @@ import {
   HttpException,
   Injectable,
 } from '@nestjs/common';
-import { RegistrosRepository } from './registros.repository';
+import { EvidenciaHistorial, RegistrosRepository } from './registros.repository';
 import { CrearRegistroDto } from './dto/crear-registro.dto';
 import { Registro } from './entities/registro.entity';
 import { TipoTareaCampo } from './entities/tipo-tarea-campo.entity';
@@ -179,10 +179,17 @@ export class RegistrosService {
       porTipo.set(c.tipoTareaId, [...(porTipo.get(c.tipoTareaId) ?? []), c]);
     }
 
+    // v13: fotos de evidencia de cada tarea
+    const evidencias = await this.registrosRepo.evidenciasDeTareas([
+      ...new Set(registros.map((r) => r.tarea.id)),
+    ]);
+
     return {
       desde: inicio,
       hasta: fin,
-      registros: registros.map((r) => this.aHistorial(r, porTipo.get(r.tarea.tipoTarea.id) ?? [])),
+      registros: registros.map((r) =>
+        this.aHistorial(r, porTipo.get(r.tarea.tipoTarea.id) ?? [], evidencias.get(r.tarea.id)),
+      ),
     };
   }
 
@@ -240,7 +247,7 @@ export class RegistrosService {
     return `${this.formatoFecha(d)}T${dos(d.getHours())}:${dos(d.getMinutes())}:${dos(d.getSeconds())}`;
   }
 
-  private aHistorial(r: Registro, campos: TipoTareaCampo[]) {
+  private aHistorial(r: Registro, campos: TipoTareaCampo[], evidencia?: EvidenciaHistorial) {
     const tarea = r.tarea;
     return {
       id: r.id,
@@ -257,6 +264,8 @@ export class RegistrosService {
         estado: tarea.estado,
         fechaFin: tarea.fechaFin,
         observacion: tarea.observacion,
+        fotosMinimas: evidencia?.fotosMinimas ?? 0,
+        fotos: evidencia?.fotos ?? [],
       },
       lote: { id: tarea.lote.id, codigo: tarea.lote.codigoLote, nombre: tarea.lote.nombreLote },
       planta: r.planta ? { id: r.planta.id, codigo: r.planta.codigoPlanta } : null,
