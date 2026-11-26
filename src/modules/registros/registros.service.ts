@@ -2,6 +2,7 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  HttpException,
   Injectable,
 } from '@nestjs/common';
 import { RegistrosRepository } from './registros.repository';
@@ -13,7 +14,14 @@ import { leerValores } from './campos/leer-valores';
 import { etapaDe } from './campos/etapa';
 import { ErpClient } from '../externos/erp.client';
 import { UsuarioSesion } from '../externos/auth.client';
-import { EstadoTareaErp } from '../externos/erp.types';
+import { EstadoTareaErp, TareaErp } from '../externos/erp.types';
+
+/** Resultado de intentar avanzar el estado de la tarea en el ERP. */
+interface EstadoAvance {
+  estadoTarea: EstadoTareaErp;
+  /** v13: fotos de evidencia que faltan para poder finalizar (0 = ninguna). */
+  fotosFaltantes: number;
+}
 
 const ORDEN_ESTADO: Record<EstadoTareaErp, number> = {
   PENDIENTE: 0,
@@ -94,21 +102,15 @@ export class RegistrosService {
       valores,
     });
 
-    // 3. Estado de la tarea en el ERP
+    // 3. Estado de la tarea en el ERP (si faltan fotos de evidencia, queda EN_PROCESO)
     const registradas = porPlanta ? await this.registrosRepo.plantasRegistradas(tarea.id) : null;
     const completa = !porPlanta || tarea.plantas.every((p) => registradas!.has(p.id));
-    const objetivo: EstadoTareaErp = completa ? 'FINALIZADA' : 'EN_PROCESO';
-
-    let estadoTarea = tarea.estado;
-    if (ORDEN_ESTADO[objetivo] > ORDEN_ESTADO[tarea.estado]) {
-      await this.erp.cambiarEstado(
-        token,
-        tarea.id,
-        objetivo,
-        completa ? dto.fechaRealizacion : undefined,
-      );
-      estadoTarea = objetivo;
-    }
+    const { estadoTarea, fotosFaltantes } = await this.avanzarEstado(
+      token,
+      tarea,
+      completa,
+      dto.fechaRealizacion,
+    );
 
     return {
       id,
@@ -116,10 +118,47 @@ export class RegistrosService {
       tareaId: tarea.id,
       plantaId,
       estadoTarea,
+      fotosFaltantes,
       fueraDePlazo,
       plantasRegistradas: registradas ? registradas.size : null,
       totalPlantas: porPlanta ? tarea.plantas.length : null,
     };
+  }
+
+  /**
+   * v13 – Finalizar la tarea después de subir sus fotos de evidencia.
+   * La app lo llama cuando ya llegaron todos los registros y las fotos.
+   * Repetible: si ya está FINALIZADA, responde igual sin cambiar nada.
+   */
+  async finalizar(usuario: UsuarioSesion, token: string, tareaId: number, fecha?: string) {
+    const tarea = await this.erp.obtenerTarea(token, tareaId);
+    if (tarea.usuario_id !== usuario.id) throw new ForbiddenException('Esta tarea no es tuya');
+    if (tarea.app_registro !== 'PRODUCCION') {
+      throw new BadRequestException('Esta tarea se registra en la app de Sanidad');
+    }
+    if (tarea.estado === 'CANCELADA') throw new BadRequestException('El docente canceló esta tarea');
+    if (tarea.estado === 'FINALIZADA') {
+      return { tareaId: tarea.id, estadoTarea: tarea.estado, fotosFaltantes: 0 };
+    }
+
+    const porPlanta = tarea.plantas.length > 0;
+    const registradas = porPlanta
+      ? await this.registrosRepo.plantasRegistradas(tarea.id)
+      : new Set<number>();
+    const ultimoLote = porPlanta ? null : await this.registrosRepo.ultimoEstado(tarea.id, null);
+    const completa = porPlanta
+      ? tarea.plantas.every((p) => registradas.has(p.id))
+      : ultimoLote === 'REGISTRADO' || ultimoLote === 'VALIDADO';
+    if (!completa) {
+      throw new ConflictException(
+        porPlanta
+          ? `Faltan plantas por registrar (${registradas.size} de ${tarea.plantas.length})`
+          : 'Todavía no registras esta actividad',
+      );
+    }
+
+    const avance = await this.avanzarEstado(token, tarea, true, fecha ?? new Date().toISOString());
+    return { tareaId: tarea.id, ...avance };
   }
 
   /** HU03 – Historial en un rango de fechas (sin rango: la semana actual). */
@@ -148,6 +187,39 @@ export class RegistrosService {
   }
 
   // ------------------------------------------------------------ ayudantes
+
+  /**
+   * Lleva la tarea a EN_PROCESO o FINALIZADA (solo avanza).
+   * v13: si el ERP no deja finalizar porque faltan fotos (422), la tarea queda
+   * EN_PROCESO y se devuelve cuántas faltan; el registro ya quedó guardado.
+   */
+  private async avanzarEstado(
+    token: string,
+    tarea: TareaErp,
+    completa: boolean,
+    fecha: string,
+  ): Promise<EstadoAvance> {
+    const objetivo: EstadoTareaErp = completa ? 'FINALIZADA' : 'EN_PROCESO';
+    if (ORDEN_ESTADO[objetivo] <= ORDEN_ESTADO[tarea.estado]) {
+      return { estadoTarea: tarea.estado, fotosFaltantes: 0 };
+    }
+
+    try {
+      await this.erp.cambiarEstado(token, tarea.id, objetivo, completa ? fecha : undefined);
+      return { estadoTarea: objetivo, fotosFaltantes: 0 };
+    } catch (e) {
+      if (objetivo !== 'FINALIZADA' || !(e instanceof HttpException) || e.getStatus() !== 422) throw e;
+
+      const cuerpo = e.getResponse() as { tiene?: number; minimo?: number };
+      const faltan = Math.max((cuerpo.minimo ?? 1) - (cuerpo.tiene ?? 0), 1);
+      let estadoTarea = tarea.estado;
+      if (tarea.estado === 'PENDIENTE') {
+        await this.erp.cambiarEstado(token, tarea.id, 'EN_PROCESO');
+        estadoTarea = 'EN_PROCESO';
+      }
+      return { estadoTarea, fotosFaltantes: faltan };
+    }
+  }
 
   private formatoFecha(d: Date): string {
     const mm = String(d.getMonth() + 1).padStart(2, '0');

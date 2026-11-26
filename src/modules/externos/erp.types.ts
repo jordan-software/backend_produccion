@@ -41,4 +41,7 @@ export interface TareaErp {
   plantas: PlantaErp[];
   campos: CampoErp[];
   registros: RegistroErp[];
+  /** v13: fotos de evidencia que exige la tarea y las que ya cuentan. */
+  fotos_minimas?: number;
+  fotos_visibles?: number;
 }
