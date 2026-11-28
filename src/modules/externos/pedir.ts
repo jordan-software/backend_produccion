@@ -30,7 +30,7 @@ export async function pedir<T>(servicio: string, url: string, op: OpcionesPetici
   }
 
   const texto = await resp.text();
-  let cuerpo: { message?: string | string[] } | null = null;
+  let cuerpo: ({ message?: string | string[] } & Record<string, unknown>) | null = null;
   if (texto) {
     try {
       cuerpo = JSON.parse(texto);
@@ -44,8 +44,9 @@ export async function pedir<T>(servicio: string, url: string, op: OpcionesPetici
   if (resp.status >= 500) {
     throw new ServiceUnavailableException(`${servicio} no está disponible. Intenta más tarde.`);
   }
+  // Se conserva todo el cuerpo del error (p. ej. tiene/minimo del 422 de fotos).
   throw new HttpException(
-    { statusCode: resp.status, message: cuerpo?.message ?? `Error ${resp.status} en ${servicio}` },
+    { ...cuerpo, statusCode: resp.status, message: cuerpo?.message ?? `Error ${resp.status} en ${servicio}` },
     resp.status,
   );
 }

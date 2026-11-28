@@ -14,6 +14,23 @@ export interface DatosRegistro {
 }
 
 /** Capa de acceso a datos: tabla registros (de Producción) y etiquetas (solo lectura). */
+export interface FotoHistorial {
+  id: number;
+  uuid: string;
+  tarea_id: number;
+  registro_id: number | null;
+  oculta: boolean;
+  motivo_ocultar: string | null;
+  tomada_en: string | null;
+  url: string;
+  url_miniatura: string;
+}
+
+export interface EvidenciaHistorial {
+  fotosMinimas: number;
+  fotos: FotoHistorial[];
+}
+
 @Injectable()
 export class RegistrosRepository {
   constructor(
@@ -109,6 +126,42 @@ export class RegistrosRepository {
   }
 
   /** HU03 – Historial del estudiante entre dos fechas (incluye los anulados, con su motivo). */
+  /**
+   * v13: fotos de evidencia y mínimo de cada tarea (tabla del ERP). Si la base aún
+   * no tiene la v13, devuelve vacío. Las URLs son las del ERP (piden el token).
+   */
+  async evidenciasDeTareas(tareaIds: number[]): Promise<Map<number, EvidenciaHistorial>> {
+    const mapa = new Map<number, EvidenciaHistorial>();
+    if (!tareaIds.length) return mapa;
+    const [{ hay }] = await this.dataSource.query(
+      `SELECT to_regclass('public.evidencias_foto') IS NOT NULL AS hay`,
+    );
+    if (!hay) return mapa;
+
+    const minimos: { id: number; minimo: number }[] = await this.dataSource.query(
+      `SELECT t.id, tt.fotos_minimas AS minimo
+         FROM tareas t JOIN tipos_tarea tt ON tt.id = t.tipo_tarea_id
+        WHERE t.id = ANY($1)`,
+      [tareaIds],
+    );
+    const fotos: FotoHistorial[] = await this.dataSource.query(
+      `SELECT f.id, f.uuid, f.tarea_id, f.registro_id, f.oculta, f.motivo_ocultar,
+              to_char(f.tomada_en AT TIME ZONE 'America/Guayaquil', 'YYYY-MM-DD"T"HH24:MI:SS') AS tomada_en,
+              '/agronomia/evidencias/' || f.id || '/archivo' AS url,
+              '/agronomia/evidencias/' || f.id || '/archivo?tam=miniatura' AS url_miniatura
+         FROM evidencias_foto f
+         LEFT JOIN registros rg ON rg.id = f.registro_id
+        WHERE f.tarea_id = ANY($1)
+          AND (rg.id IS NULL OR rg.estado::text <> 'ANULADO')
+        ORDER BY f.subida_en, f.id`,
+      [tareaIds],
+    );
+    for (const { id, minimo } of minimos) {
+      mapa.set(id, { fotosMinimas: Number(minimo), fotos: fotos.filter((f) => f.tarea_id === id) });
+    }
+    return mapa;
+  }
+
   historialDeUsuario(usuarioId: number, desde: string, hasta: string, limite = 500): Promise<Registro[]> {
     return this.repo
       .createQueryBuilder('registro')

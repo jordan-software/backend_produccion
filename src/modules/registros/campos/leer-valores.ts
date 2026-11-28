@@ -6,6 +6,8 @@ export interface DatoRegistro {
   etiqueta: string;
   valor: string;
   unidad?: string;
+  /** Valor tal cual se guardó (para que la app pueda editar el registro). */
+  crudo?: string;
 }
 
 const PROPIEDAD: Record<string, keyof Registro> = {
@@ -36,11 +38,22 @@ export function leerValores(campos: TipoTareaCampo[], r: Registro): DatoRegistro
       valor = Number(crudo).toLocaleString('es-EC', { maximumFractionDigits: 2 });
     } else valor = String(crudo);
 
-    datos.push({ clave: c.campo, etiqueta: c.etiqueta, valor, ...(c.unidad ? { unidad: c.unidad } : {}) });
+    datos.push({
+      clave: c.campo,
+      etiqueta: c.etiqueta,
+      valor,
+      crudo: crudo instanceof Date ? crudo.toISOString().slice(0, 10) : String(crudo),
+      ...(c.unidad ? { unidad: c.unidad } : {}),
+    });
   }
 
   if (r.descripcion) {
-    datos.push({ clave: 'observaciones', etiqueta: 'Observaciones', valor: r.descripcion });
+    datos.push({
+      clave: 'observaciones',
+      etiqueta: 'Observaciones',
+      valor: r.descripcion,
+      crudo: r.descripcion,
+    });
   }
   return datos;
 }
