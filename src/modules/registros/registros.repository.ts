@@ -31,6 +31,24 @@ export interface EvidenciaHistorial {
   fotos: FotoHistorial[];
 }
 
+/** Quién tiene cada planta de una actividad en grupo (su primer registro, aunque esté anulado). */
+export interface DuenoPlanta {
+  planificacionId: number;
+  plantaId: number;
+  tareaId: number;
+  usuarioId: number;
+  estudiante: string;
+  /** Estado del último registro de esa planta en la tarea del dueño. */
+  estado: EstadoRegistro;
+}
+
+export interface MiembroGrupo {
+  planificacionId: number;
+  tareaId: number;
+  usuarioId: number;
+  nombre: string;
+}
+
 @Injectable()
 export class RegistrosRepository {
   constructor(
@@ -117,6 +135,79 @@ export class RegistrosRepository {
       [tareaId],
     );
     return new Set(filas.map((f) => Number(f.planta_id)));
+  }
+
+  // ------------------------------------------------------------ tareas en grupo
+
+  /**
+   * Dueño de cada planta en las actividades dadas: la tarea (estudiante) que la
+   * registró primero. Cuenta aunque su último registro esté anulado: le toca a
+   * esa misma persona corregirlo. Las tareas canceladas no cuentan.
+   */
+  async duenosDePlantas(planificacionIds: number[]): Promise<DuenoPlanta[]> {
+    if (!planificacionIds.length) return [];
+    const filas: {
+      planificacion_id: number;
+      planta_id: number;
+      tarea_id: number;
+      usuario_id: number;
+      estudiante: string | null;
+      estado: EstadoRegistro;
+    }[] = await this.dataSource.query(
+      `SELECT DISTINCT ON (u.planificacion_id, u.planta_id)
+              u.planificacion_id, u.planta_id, u.tarea_id, u.usuario_id, u.estudiante, u.estado
+         FROM (SELECT DISTINCT ON (rg.tarea_id, rg.planta_id)
+                      t.planificacion_id, rg.planta_id, rg.tarea_id, t.usuario_id,
+                      trim(e.nombres || ' ' || e.apellidos) AS estudiante, rg.estado::text AS estado,
+                      min(rg.id) OVER (PARTITION BY rg.tarea_id, rg.planta_id) AS primero
+                 FROM registros rg
+                 JOIN tareas t ON t.id = rg.tarea_id
+                 JOIN usuarios e ON e.id = t.usuario_id
+                WHERE t.planificacion_id = ANY($1) AND t.estado::text <> 'CANCELADA'
+                  AND rg.planta_id IS NOT NULL
+                ORDER BY rg.tarea_id, rg.planta_id, rg.id DESC) u
+        ORDER BY u.planificacion_id, u.planta_id, u.primero`,
+      [planificacionIds],
+    );
+    return filas.map((f) => ({
+      planificacionId: Number(f.planificacion_id),
+      plantaId: Number(f.planta_id),
+      tareaId: Number(f.tarea_id),
+      usuarioId: Number(f.usuario_id),
+      estudiante: f.estudiante ?? '',
+      estado: f.estado,
+    }));
+  }
+
+  /** Tareas (con su estudiante) de las actividades dadas, sin las canceladas. */
+  async miembrosDeGrupos(planificacionIds: number[]): Promise<MiembroGrupo[]> {
+    if (!planificacionIds.length) return [];
+    const filas: { planificacion_id: number; tarea_id: number; usuario_id: number; nombre: string | null }[] =
+      await this.dataSource.query(
+      `SELECT t.planificacion_id, t.id AS tarea_id, t.usuario_id, trim(e.nombres || ' ' || e.apellidos) AS nombre
+         FROM tareas t JOIN usuarios e ON e.id = t.usuario_id
+        WHERE t.planificacion_id = ANY($1) AND t.estado::text <> 'CANCELADA'
+        ORDER BY e.apellidos, e.nombres`,
+      [planificacionIds],
+    );
+    return filas.map((f) => ({
+      planificacionId: Number(f.planificacion_id),
+      tareaId: Number(f.tarea_id),
+      usuarioId: Number(f.usuario_id),
+      nombre: f.nombre ?? '',
+    }));
+  }
+
+  /** Tareas abiertas (o finalizadas hace poco) del estudiante que vienen de una actividad. */
+  async tareasDeActividad(usuarioId: number): Promise<{ tareaId: number; planificacionId: number }[]> {
+    const filas: { tarea_id: number; planificacion_id: number }[] = await this.dataSource.query(
+      `SELECT t.id AS tarea_id, t.planificacion_id
+         FROM tareas t
+        WHERE t.usuario_id = $1 AND t.planificacion_id IS NOT NULL AND t.estado::text <> 'CANCELADA'
+          AND (t.estado::text <> 'FINALIZADA' OR t.fecha_fin >= current_date - 7)`,
+      [usuarioId],
+    );
+    return filas.map((f) => ({ tareaId: Number(f.tarea_id), planificacionId: Number(f.planificacion_id) }));
   }
 
   /** Etiquetas de varios tipos de tarea, en su orden. */

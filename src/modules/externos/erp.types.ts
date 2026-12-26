@@ -31,6 +31,8 @@ export interface TareaErp {
   id: number;
   estado: EstadoTareaErp;
   usuario_id: number;
+  /** Actividad del docente: sus tareas (una por estudiante) forman el grupo. */
+  planificacion_id: number | null;
   fecha_inicio: string | null;
   fecha_fin: string | null;
   tipo_tarea_id: number;

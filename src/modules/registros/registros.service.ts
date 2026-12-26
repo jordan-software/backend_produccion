@@ -5,7 +5,7 @@ import {
   HttpException,
   Injectable,
 } from '@nestjs/common';
-import { EvidenciaHistorial, RegistrosRepository } from './registros.repository';
+import { DuenoPlanta, EvidenciaHistorial, RegistrosRepository } from './registros.repository';
 import { CrearRegistroDto } from './dto/crear-registro.dto';
 import { Registro } from './entities/registro.entity';
 import { TipoTareaCampo } from './entities/tipo-tarea-campo.entity';
@@ -76,7 +76,22 @@ export class RegistrosService {
     //  - último REGISTRADO → se corrige (UPDATE)
     //  - último ANULADO → fila nueva (el ERP ya devolvió la tarea a EN_PROCESO)
     const reenvio = await this.registrosRepo.buscarPorUuid(dto.uuid);
+    // Tarea en grupo: cada planta es de quien la registró primero (los demás no la tocan)
+    const duenos = porPlanta && tarea.planificacion_id
+      ? await this.registrosRepo.duenosDePlantas([tarea.planificacion_id])
+      : [];
     if (!reenvio) {
+      const dueno = duenos.find((d) => d.plantaId === plantaId);
+      if (dueno && dueno.tareaId !== tarea.id) {
+        const codigo = tarea.plantas.find((p) => p.id === plantaId)?.codigo_planta ?? '';
+        throw new ConflictException({
+          statusCode: 409,
+          codigo: 'PLANTA_DE_COMPANERO',
+          message: `La planta ${codigo} ya la registró ${dueno.estudiante}. Elige otra planta de la tarea.`,
+          estudiante: dueno.estudiante,
+          plantaId,
+        });
+      }
       const ultimo = await this.registrosRepo.ultimoEstado(tarea.id, plantaId);
       if (ultimo === 'VALIDADO') {
         throw new ConflictException('El docente ya validó este registro; no se puede modificar');
@@ -102,8 +117,9 @@ export class RegistrosService {
       valores,
     });
 
-    // 3. Estado de la tarea en el ERP (si faltan fotos de evidencia, queda EN_PROCESO)
-    const registradas = porPlanta ? await this.registrosRepo.plantasRegistradas(tarea.id) : null;
+    // 3. Estado de la tarea en el ERP (si faltan fotos de evidencia, queda EN_PROCESO).
+    //    En grupo cuentan las plantas que registró cualquiera del grupo.
+    const registradas = porPlanta ? await this.plantasDelGrupo(tarea) : null;
     const completa = !porPlanta || tarea.plantas.every((p) => registradas!.has(p.id));
     const { estadoTarea, fotosFaltantes } = await this.avanzarEstado(
       token,
@@ -142,13 +158,15 @@ export class RegistrosService {
     }
 
     const porPlanta = tarea.plantas.length > 0;
-    const registradas = porPlanta
-      ? await this.registrosRepo.plantasRegistradas(tarea.id)
-      : new Set<number>();
+    const registradas = porPlanta ? await this.plantasDelGrupo(tarea) : new Set<number>();
     const ultimoLote = porPlanta ? null : await this.registrosRepo.ultimoEstado(tarea.id, null);
     const completa = porPlanta
       ? tarea.plantas.every((p) => registradas.has(p.id))
       : ultimoLote === 'REGISTRADO' || ultimoLote === 'VALIDADO';
+    // En grupo solo se finaliza la tarea de quien registró al menos una planta.
+    if (porPlanta && tarea.planificacion_id && (await this.registrosRepo.plantasRegistradas(tarea.id)).size === 0) {
+      throw new ConflictException('No registraste ninguna planta de esta tarea en grupo');
+    }
     if (!completa) {
       throw new ConflictException(
         porPlanta
@@ -159,6 +177,33 @@ export class RegistrosService {
 
     const avance = await this.avanzarEstado(token, tarea, true, fecha ?? new Date().toISOString());
     return { tareaId: tarea.id, ...avance };
+  }
+
+  /**
+   * Tareas en grupo: por cada tarea del estudiante que viene de una actividad
+   * con más de un estudiante, sus compañeros y las plantas que ya registraron
+   * ellos (para marcarlas en el mapa y no dejar registrarlas de nuevo).
+   */
+  async grupos(usuarioId: number) {
+    const propias = await this.registrosRepo.tareasDeActividad(usuarioId);
+    const ids = [...new Set(propias.map((t) => t.planificacionId))];
+    const [miembros, duenos] = await Promise.all([
+      this.registrosRepo.miembrosDeGrupos(ids),
+      this.registrosRepo.duenosDePlantas(ids),
+    ]);
+
+    return propias
+      .map(({ tareaId, planificacionId }) => ({
+        tareaId,
+        planificacionId,
+        companeros: miembros
+          .filter((m) => m.planificacionId === planificacionId && m.tareaId !== tareaId)
+          .map((m) => ({ usuarioId: m.usuarioId, nombre: m.nombre })),
+        plantas: duenos
+          .filter((d) => d.planificacionId === planificacionId && d.tareaId !== tareaId)
+          .map((d) => ({ plantaId: d.plantaId, estudiante: d.estudiante, estado: d.estado })),
+      }))
+      .filter((g) => g.companeros.length > 0);
   }
 
   /** HU03 – Historial en un rango de fechas (sin rango: la semana actual). */
@@ -194,6 +239,16 @@ export class RegistrosService {
   }
 
   // ------------------------------------------------------------ ayudantes
+
+  /**
+   * Plantas con registro vigente (no anulado). Si la tarea es de una actividad en
+   * grupo, cuenta el registro de quien sea dueño de cada planta; si no, solo los suyos.
+   */
+  private async plantasDelGrupo(tarea: TareaErp): Promise<Set<number>> {
+    if (!tarea.planificacion_id) return this.registrosRepo.plantasRegistradas(tarea.id);
+    const duenos: DuenoPlanta[] = await this.registrosRepo.duenosDePlantas([tarea.planificacion_id]);
+    return new Set(duenos.filter((d) => d.estado !== 'ANULADO').map((d) => d.plantaId));
+  }
 
   /**
    * Lleva la tarea a EN_PROCESO o FINALIZADA (solo avanza).

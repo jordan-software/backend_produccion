@@ -41,6 +41,12 @@ export class RegistrosController {
 export class TareasMovilController {
   constructor(private readonly registrosService: RegistrosService) {}
 
+  // GET /movil/tareas/grupo → compañeros y plantas ya registradas por ellos en cada tarea en grupo
+  @Get('grupo')
+  grupos(@UsuarioId() usuarioId: number) {
+    return this.registrosService.grupos(usuarioId);
+  }
+
   // POST /movil/tareas/77/finalizar  { "fechaFinalizacion": "2026-11-26T10:30:00-05:00" }
   @Post(':id/finalizar')
   @HttpCode(200)

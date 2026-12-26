@@ -127,6 +127,8 @@ export class EstadoRepository {
       .addSelect(`COUNT(DISTINCT ${dia('l.fecha_registro')}) FILTER (WHERE ${fuera})`, 'dias_fuera')
       .addSelect(`TO_CHAR(MAX(l.fecha_registro) AT TIME ZONE 'America/Guayaquil', 'YYYY-MM-DD HH24:MI')`, 'ultima')
       .where('s.dispositivo_id IN (:...dispositivos)', { dispositivos })
+      // En la web solo se muestran temperatura y humedad (el pH ya no se usa).
+      .andWhere("s.tipo IN ('TEMPERATURA', 'HUMEDAD')")
       .groupBy('s.id')
       .orderBy('s.id')
       .getRawMany();

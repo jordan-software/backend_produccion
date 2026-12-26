@@ -19,6 +19,10 @@ import { EstadoModule } from './modules/estado/estado.module';
         database: config.get<string>('DB_NAME'),
         entities: [__dirname + '/**/*.entity{.ts,.js}'],
         synchronize: false, // la estructura de la base la maneja el ERP
+        // Base en la nube (DigitalOcean): exige SSL. En local queda apagado.
+        ssl: config.get('DB_SSL') === 'true' ? { rejectUnauthorized: false } : false,
+        // Conexiones que este backend mantiene abiertas (la base en la nube tiene un límite total)
+        extra: { max: Number(config.get('DB_POOL_MAX') ?? 10) },
       }),
     }),
     RegistrosModule,

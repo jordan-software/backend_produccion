@@ -225,7 +225,7 @@ export class EstadoService {
   /** Condiciones ambientales del lote en el período (null si no tiene estación). */
   private async clima(estaciones: { id: number; nombre: string | null }[], f: ReturnType<RendimientoService['filtro']>) {
     if (estaciones.length === 0) return null;
-    const NOMBRES: Record<string, string> = { TEMPERATURA: 'Temperatura', HUMEDAD: 'Humedad', PH: 'pH del suelo' };
+    const NOMBRES: Record<string, string> = { TEMPERATURA: 'Temperatura', HUMEDAD: 'Humedad' };
 
     const resumen = await this.repo.resumenSensores(
       estaciones.map((e) => Number(e.id)),
